@@ -22,6 +22,7 @@ use proxyfor::{
     cert::CertificateAuthority,
     server::{PrintMode, Server, ServerBuilder},
 };
+use serde_json::json;
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::time::timeout;
 use tokio::{net::TcpListener, sync::oneshot};
@@ -81,6 +82,31 @@ async fn test_server(req: Request<Incoming>) -> Result<Response<BoxBody<Bytes, a
             if let Some(content_type) = content_type {
                 res.headers_mut().insert(CONTENT_TYPE, content_type);
             }
+            Ok(res)
+        }
+        (&Method::POST, "/inspect" | "/inspect2") => {
+            let (parts, body) = req.into_parts();
+            let bytes = body.collect().await?.to_bytes();
+            let headers = parts
+                .headers
+                .iter()
+                .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or_default().to_string()))
+                .collect::<std::collections::BTreeMap<String, String>>();
+            let body = json!({
+                "method": parts.method.as_str(),
+                "path": parts.uri.path(),
+                "query": parts.uri.query().unwrap_or_default(),
+                "headers": headers,
+                "body": String::from_utf8_lossy(&bytes).to_string(),
+            });
+            let body_data = serde_json::to_vec(&body)?;
+            let body = Full::new(Bytes::from(body_data))
+                .map_err(|err| anyhow!("{err}"))
+                .boxed();
+            let res = Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .body(body)?;
             Ok(res)
         }
         _ => {

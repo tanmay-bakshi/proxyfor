@@ -1,6 +1,7 @@
 use crate::{
     cert::CertificateAuthority,
     filter::{is_match_title, is_match_type, TitleFilter},
+    mutation::{MutableHttpRequest, RequestMutator, JS_LOG_PREFIX},
     rewind::Rewind,
     state::State,
     traffic::{extract_mime, Traffic},
@@ -13,7 +14,7 @@ use futures_util::{stream, Sink, SinkExt, Stream, StreamExt, TryStreamExt};
 use http::{
     header::{
         CACHE_CONTROL, CONNECTION, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LENGTH,
-        CONTENT_TYPE, PROXY_AUTHORIZATION,
+        CONTENT_TYPE, PROXY_AUTHORIZATION, TRANSFER_ENCODING,
     },
     uri::{Authority, Scheme},
     HeaderValue,
@@ -65,6 +66,7 @@ type TrafficDoneSender = mpsc::UnboundedSender<(usize, u64)>;
 pub struct ServerBuilder {
     ca: CertificateAuthority,
     reverse_proxy_url: Option<String>,
+    request_mutator: Option<Arc<RequestMutator>>,
     title_filters: Vec<TitleFilter>,
     mime_filters: Vec<String>,
     web: bool,
@@ -76,6 +78,7 @@ impl ServerBuilder {
         Self {
             ca,
             reverse_proxy_url: None,
+            request_mutator: None,
             title_filters: vec![],
             mime_filters: vec![],
             web: false,
@@ -85,6 +88,11 @@ impl ServerBuilder {
 
     pub fn reverse_proxy_url(mut self, reverse_proxy_url: Option<String>) -> Self {
         self.reverse_proxy_url = reverse_proxy_url;
+        self
+    }
+
+    pub fn request_mutator(mut self, request_mutator: Option<Arc<RequestMutator>>) -> Self {
+        self.request_mutator = request_mutator;
         self
     }
 
@@ -110,8 +118,9 @@ impl ServerBuilder {
     pub fn build(self) -> Arc<Server> {
         let temp_dir = std::env::temp_dir().join(format!("proxyfor-{}", process::id()));
         info!(
-            "reverse_proxy_url={:?}, title_filters={:?}, mime_filters={:?}, web={}, temp_dir={}",
+            "reverse_proxy_url={:?}, request_mutation_config={}, title_filters={:?}, mime_filters={:?}, web={}, temp_dir={}",
             self.reverse_proxy_url,
+            self.request_mutator.is_some(),
             self.title_filters,
             self.mime_filters,
             self.web,
@@ -120,6 +129,7 @@ impl ServerBuilder {
         Arc::new(Server {
             ca: self.ca,
             reverse_proxy_url: self.reverse_proxy_url,
+            request_mutator: self.request_mutator,
             title_filters: self.title_filters,
             mime_filters: self.mime_filters,
             web: self.web,
@@ -132,6 +142,7 @@ impl ServerBuilder {
 pub struct Server {
     ca: CertificateAuthority,
     reverse_proxy_url: Option<String>,
+    request_mutator: Option<Arc<RequestMutator>>,
     title_filters: Vec<TitleFilter>,
     mime_filters: Vec<String>,
     web: bool,
@@ -262,6 +273,29 @@ impl Server {
             return Ok(res);
         }
 
+        let should_mutate_request = match (&self.request_mutator, &self.reverse_proxy_url) {
+            (Some(mutator), Some(_base_url))
+                if req_uri.starts_with('/')
+                    && method != Method::CONNECT
+                    && !hyper_tungstenite::is_upgrade_request(&req) =>
+            {
+                mutator.any_rule_matches_method_path(method.as_str(), req.uri().path())
+            }
+            _ => false,
+        };
+
+        if should_mutate_request {
+            let Some(base_url) = self.reverse_proxy_url.as_deref() else {
+                let mut res = Response::default();
+                *res.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                set_res_body(&mut res, "No reserver proxy url");
+                return Ok(res);
+            };
+            return self
+                .handle_mutated_http_request(req, base_url, traffic_done_tx)
+                .await;
+        }
+
         let mut traffic = Traffic::new(&uri, method.as_str());
 
         traffic.check_match(is_match_title(
@@ -306,6 +340,196 @@ impl Server {
         };
 
         let req_body = BodyWrapper::new(req.into_body(), req_body_file, None);
+
+        let proxy_req = match builder.body(req_body) {
+            Ok(v) => v,
+            Err(err) => {
+                return self
+                    .internal_server_error(err, traffic, traffic_done_tx)
+                    .await;
+            }
+        };
+
+        traffic.set_start_time();
+        let builder = Client::builder(TokioExecutor::new());
+        let proxy_res = if uri.starts_with("https://") {
+            builder
+                .build(
+                    HttpsConnectorBuilder::new()
+                        .with_webpki_roots()
+                        .https_only()
+                        .enable_all_versions()
+                        .build(),
+                )
+                .request(proxy_req)
+                .await
+        } else {
+            builder.build(HttpConnector::new()).request(proxy_req).await
+        };
+
+        let proxy_res = match proxy_res {
+            Ok(v) => v,
+            Err(err) => {
+                return self
+                    .internal_server_error(err, traffic, traffic_done_tx)
+                    .await;
+            }
+        };
+
+        self.process_proxy_res(proxy_res, traffic, traffic_done_tx)
+            .await
+    }
+
+    async fn handle_mutated_http_request(
+        &self,
+        req: Request,
+        base_url: &str,
+        traffic_done_tx: TrafficDoneSender,
+    ) -> Result<Response, hyper::Error> {
+        let (parts, body) = req.into_parts();
+        let original_uri = parts.uri.to_string();
+        let query = parts.uri.query().map(|v| v.trim_start_matches('?').to_string());
+
+        let mut mutable_request = MutableHttpRequest {
+            method: parts.method,
+            path: parts.uri.path().to_string(),
+            query,
+            headers: parts.headers,
+            body: Vec::new(),
+        };
+
+        let bytes = match body.collect().await {
+            Ok(collected) => collected.to_bytes(),
+            Err(err) => {
+                let uri = format!("{base_url}{original_uri}");
+                let mut traffic = Traffic::new(&uri, mutable_request.method.as_str());
+                traffic.check_match(is_match_title(
+                    &self.title_filters,
+                    &format!("{} {}", mutable_request.method, uri),
+                ));
+                traffic.set_req_headers(&mutable_request.headers);
+                return self
+                    .internal_server_error(err, traffic, traffic_done_tx)
+                    .await;
+            }
+        };
+
+        mutable_request.body = bytes.to_vec();
+        let Some(mutator) = self.request_mutator.as_ref() else {
+            let uri = format!("{base_url}{original_uri}");
+            let mut traffic = Traffic::new(&uri, mutable_request.method.as_str());
+            traffic.check_match(is_match_title(
+                &self.title_filters,
+                &format!("{} {}", mutable_request.method, uri),
+            ));
+            traffic.set_req_headers(&mutable_request.headers);
+            let mut res = self
+                .internal_server_error("Request mutator not configured", traffic, traffic_done_tx)
+                .await?;
+            set_res_body(&mut res, "Request mutator not configured");
+            return Ok(res);
+        };
+
+        if let Err(err) = mutator.apply_in_place(&mut mutable_request) {
+            let uri = format_reverse_proxy_uri(base_url, &mutable_request.path, &mutable_request.query);
+            let mut traffic = Traffic::new(&uri, mutable_request.method.as_str());
+            traffic.check_match(is_match_title(
+                &self.title_filters,
+                &format!("{} {}", mutable_request.method, uri),
+            ));
+            traffic.set_req_headers(&mutable_request.headers);
+
+            let request_body_file = if traffic.valid {
+                match self.req_body_file(&mut traffic) {
+                    Ok(mut file) => {
+                        if let Err(write_err) = file.write_all(&mutable_request.body) {
+                            return self
+                                .internal_server_error(write_err, traffic, traffic_done_tx)
+                                .await;
+                        }
+                        Some(file)
+                    }
+                    Err(err) => {
+                        return self
+                            .internal_server_error(err, traffic, traffic_done_tx)
+                            .await;
+                    }
+                }
+            } else {
+                None
+            };
+            drop(request_body_file);
+
+            let err_text = format!("{err:#}");
+            error!("{JS_LOG_PREFIX} Request mutation failed: {err_text}");
+            eprintln!("{JS_LOG_PREFIX} Request mutation failed: {err_text}");
+            let mut res = self
+                .internal_server_error(&err_text, traffic, traffic_done_tx)
+                .await?;
+            set_res_body(&mut res, err_text);
+            return Ok(res);
+        }
+
+        if !mutable_request.path.starts_with('/') {
+            let uri = format_reverse_proxy_uri(base_url, &mutable_request.path, &mutable_request.query);
+            let mut traffic = Traffic::new(&uri, mutable_request.method.as_str());
+            traffic.check_match(is_match_title(
+                &self.title_filters,
+                &format!("{} {}", mutable_request.method, uri),
+            ));
+            traffic.set_req_headers(&mutable_request.headers);
+            let err_text = format!(
+                "Request mutation produced invalid path '{}': path must start with '/'",
+                mutable_request.path
+            );
+            let mut res = self
+                .internal_server_error(&err_text, traffic, traffic_done_tx)
+                .await?;
+            set_res_body(&mut res, err_text);
+            return Ok(res);
+        }
+
+        normalize_mutated_request(&mut mutable_request);
+
+        let uri = format_reverse_proxy_uri(base_url, &mutable_request.path, &mutable_request.query);
+        let mut traffic = Traffic::new(&uri, mutable_request.method.as_str());
+
+        traffic.check_match(is_match_title(
+            &self.title_filters,
+            &format!("{} {}", mutable_request.method, uri),
+        ));
+
+        traffic.set_req_headers(&mutable_request.headers);
+
+        if traffic.valid {
+            match self.req_body_file(&mut traffic) {
+                Ok(mut file) => {
+                    if let Err(err) = file.write_all(&mutable_request.body) {
+                        return self
+                            .internal_server_error(err, traffic, traffic_done_tx)
+                            .await;
+                    }
+                }
+                Err(err) => {
+                    return self
+                        .internal_server_error(err, traffic, traffic_done_tx)
+                        .await;
+                }
+            }
+        }
+
+        let mut builder = hyper::Request::builder()
+            .uri(&uri)
+            .method(mutable_request.method.clone());
+
+        for (key, value) in mutable_request.headers.iter() {
+            if matches!(key, &HOST | &CONNECTION | &PROXY_AUTHORIZATION) {
+                continue;
+            }
+            builder = builder.header(key.clone(), value.clone());
+        }
+
+        let req_body = Full::new(Bytes::from(mutable_request.body));
 
         let proxy_req = match builder.body(req_body) {
             Ok(v) => v,
@@ -973,6 +1197,35 @@ where
             Poll::Pending => Poll::Pending,
         }
     }
+}
+
+fn format_reverse_proxy_uri(base_url: &str, path: &str, query: &Option<String>) -> String {
+    let mut uri = format!("{base_url}{path}");
+    let Some(query) = query.as_ref() else {
+        return uri;
+    };
+    let query = query.trim_start_matches('?');
+    if query.is_empty() {
+        return uri;
+    }
+    uri.push('?');
+    uri.push_str(query);
+    uri
+}
+
+fn normalize_mutated_request(req: &mut MutableHttpRequest) {
+    if let Some(query) = req.query.as_mut() {
+        *query = query.trim_start_matches('?').to_string();
+        if query.is_empty() {
+            req.query = None;
+        }
+    }
+
+    req.headers.remove(CONTENT_LENGTH);
+    if let Ok(content_length_value) = HeaderValue::from_str(&req.body.len().to_string()) {
+        req.headers.insert(CONTENT_LENGTH, content_length_value);
+    }
+    req.headers.remove(TRANSFER_ENCODING);
 }
 
 fn set_res_body<T: std::fmt::Display>(res: &mut Response, body: T) {

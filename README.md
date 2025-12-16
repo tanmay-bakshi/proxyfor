@@ -78,6 +78,8 @@ Options:
   -W, --web                   Enable user-friendly web interface
   -T, --tui                   Eenter TUI
   -D, --dump                  Dump all traffics
+      --request-mutation-config <FILE>
+                              Request mutation config YAML file (reverse proxy mode only)
   -h, --help                  Print help
   -V, --version               Print version
 ```
@@ -119,6 +121,36 @@ Filter based on MIME types:
 proxyfor -m application/json -m application/ld+json
 proxyfor -m text/
 ```
+
+## Reverse Proxy Request Mutation (JS)
+
+In reverse proxy mode, you can provide a YAML config that mutates matching requests before they are forwarded upstream:
+
+```bash
+proxyfor https://httpbin.org --request-mutation-config rules.yaml
+```
+
+`rules.yaml` is a list of rules. Each rule contains an intercept (method + path, both support wildcards like `*`) and a JS snippet that defines a `mutateRequest(req)` function:
+
+```yaml
+- intercept:
+    method: POST
+    path: /anything/*
+  mutation: |
+    function mutateRequest(req) {
+      console.log("before", req.method, req.path);
+
+      req.headers["x-proxyfor-mutated"] = "1";
+      req.body = "{\"hello\":\"world\"}";
+    }
+```
+
+The `req` object contains:
+- `method` (string), `path` (string), `query` (string|null)
+- `headers` (object of `string` or `string[]`)
+- `body` (string|null), `body_base64` (string), `body_is_utf8` (boolean)
+
+JS `console.log/info/warn/error` output is forwarded to stdout/stderr prefixed with `[proxyfor-js]`.
 
 ## CA Certificate Installation
 

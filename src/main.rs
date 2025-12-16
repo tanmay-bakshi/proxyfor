@@ -4,6 +4,7 @@ extern crate log;
 use proxyfor::{
     cert::{init_ca, CertificateAuthority},
     filter::parse_title_filters,
+    mutation::RequestMutator,
     server::{PrintMode, ServerBuilder, WEB_PREFIX},
     tui,
 };
@@ -35,6 +36,18 @@ async fn main() -> Result<()> {
         parse_addr(&cli.listen).ok_or_else(|| anyhow!("Invalid addr '{}'", cli.listen))?;
     let addr = format!("{}:{}", ip, port);
     let reverse_proxy_url = cli.reverse_proxy_url.map(sanitize_reverse_proxy_url);
+    let request_mutator = if let Some(config_path) = &cli.request_mutation_config {
+        if reverse_proxy_url.is_none() {
+            return Err(anyhow!(
+                "--request-mutation-config requires reverse proxy mode (provide the [URL] argument)"
+            ));
+        }
+        Some(std::sync::Arc::new(
+            RequestMutator::from_yaml_path(config_path)?,
+        ))
+    } else {
+        None
+    };
     let title_filters = parse_title_filters(&cli.filters)?;
     let mime_filters: Vec<String> = cli.mime_filters.iter().map(|v| v.to_lowercase()).collect();
     let listener = TcpListener::bind(SocketAddr::new(ip, port)).await?;
@@ -49,6 +62,7 @@ async fn main() -> Result<()> {
     };
     let server = ServerBuilder::new(ca)
         .reverse_proxy_url(reverse_proxy_url)
+        .request_mutator(request_mutator)
         .title_filters(title_filters)
         .mime_filters(mime_filters)
         .web(cli.web)
@@ -95,6 +109,9 @@ struct Cli {
     /// Dump all traffics
     #[clap(short = 'D', long)]
     dump: bool,
+    /// Request mutation config YAML file (reverse proxy mode only)
+    #[clap(long, value_name = "FILE")]
+    request_mutation_config: Option<PathBuf>,
     /// Reverse proxy url
     #[clap(value_name = "URL")]
     reverse_proxy_url: Option<String>,
