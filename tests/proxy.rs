@@ -197,3 +197,88 @@ async fn test_reverse_http_request_mutation() -> Result<()> {
     let _ = stop_proxy.send(());
     Ok(())
 }
+
+#[tokio::test]
+async fn test_reverse_http_request_intercept_response() -> Result<()> {
+    let (server_addr, stop_server) = start_http_server().await?;
+
+    let yaml = r#"
+- intercept:
+    method: POST
+    path: /inspect
+  mutation: |
+    function mutateRequest(req) {
+      console.log("intercepting", req.method, req.path);
+      req.headers["x-proxyfor-mutated"] = "yes";
+      return {
+        status: 200,
+        headers: {
+          "content-type": "text/event-stream",
+          "x-intercepted": "1"
+        },
+        body_base64: "ZGF0YTogaGkKCg=="
+      };
+    }
+"#;
+
+    let mutator = Arc::new(RequestMutator::from_yaml_str(yaml)?);
+
+    let ca = build_ca()?;
+    let server = ServerBuilder::new(ca)
+        .print_mode(PrintMode::Nothing)
+        .reverse_proxy_url(Some(format!("http://localhost:{}", server_addr.port())))
+        .request_mutator(Some(mutator))
+        .build();
+    let state = server.state();
+
+    let (proxy_addr, stop_proxy) = run_proxy_server(server).await?;
+
+    let client = build_client()?;
+    let res = client
+        .post(format!("http://localhost:{}/inspect", proxy_addr.port()))
+        .header("content-type", "text/plain")
+        .body("original")
+        .send()
+        .await?;
+
+    assert_eq!(res.status(), 200);
+    assert_eq!(
+        res.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default(),
+        "text/event-stream"
+    );
+    assert_eq!(
+        res.headers()
+            .get("x-intercepted")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default(),
+        "1"
+    );
+    assert_eq!(res.text().await?, "data: hi\n\n");
+
+    let traffic = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(traffic) = state.get_traffic(1).await {
+                break traffic;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+
+    assert_eq!(traffic.status, Some(200));
+    assert_eq!(traffic.method, "POST");
+    assert!(traffic.uri.ends_with("/inspect"));
+
+    let (req_body, _) = traffic.export("req-body").await?;
+    assert_eq!(req_body, "original");
+
+    let (res_body, _) = traffic.export("res-body").await?;
+    assert_eq!(res_body, "data: hi\n\n");
+
+    let _ = stop_server.send(());
+    let _ = stop_proxy.send(());
+    Ok(())
+}

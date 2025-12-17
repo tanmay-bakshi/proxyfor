@@ -13,7 +13,7 @@ use boa_engine::{
     object::{ObjectInitializer, builtins::JsArray},
     property::{Attribute, PropertyKey},
 };
-use http::{HeaderMap, HeaderValue, Method};
+use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use serde::Deserialize;
 use std::{collections::HashSet, fs, path::Path};
 
@@ -28,6 +28,13 @@ pub struct MutableHttpRequest {
     pub method: Method,
     pub path: String,
     pub query: Option<String>,
+    pub headers: HeaderMap,
+    pub body: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct InterceptedHttpResponse {
+    pub status: StatusCode,
     pub headers: HeaderMap,
     pub body: Vec<u8>,
 }
@@ -96,16 +103,19 @@ impl RequestMutator {
             .any(|rule| rule.matches_method_path(method, path))
     }
 
-    pub fn apply_in_place(&self, req: &mut MutableHttpRequest) -> Result<()> {
+    pub fn apply_in_place(&self, req: &mut MutableHttpRequest) -> Result<Option<InterceptedHttpResponse>> {
         for (idx0, rule) in self.rules.iter().enumerate() {
             if !rule.matches_method_path(req.method.as_str(), req.path.as_str()) {
                 continue;
             }
             let idx_1b = idx0 + 1;
-            apply_rule_js_code(rule, idx_1b, req)
+            let response = apply_rule_js_code(rule, idx_1b, req)
                 .with_context(|| format!("Request mutation rule #{idx_1b} failed"))?;
+            if response.is_some() {
+                return Ok(response);
+            }
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -170,7 +180,11 @@ fn validate_rule_js_code(rule: &RequestMutationRule, idx_1b: usize) -> Result<()
     );
 }
 
-fn apply_rule_js_code(rule: &RequestMutationRule, idx_1b: usize, req: &mut MutableHttpRequest) -> Result<()> {
+fn apply_rule_js_code(
+    rule: &RequestMutationRule,
+    idx_1b: usize,
+    req: &mut MutableHttpRequest,
+) -> Result<Option<InterceptedHttpResponse>> {
     let rule_label = rule.label(idx_1b);
     let original_body: Vec<u8> = req.body.clone();
     let original_body_base64 = base64_encode(&original_body);
@@ -198,18 +212,30 @@ fn apply_rule_js_code(rule: &RequestMutationRule, idx_1b: usize, req: &mut Mutab
         .call(&JsValue::undefined(), &[request_obj.clone().into()], &mut context)
         .map_err(|err| anyhow!("JS error in {rule_label}: {err}"))?;
 
-    let mutated_value = if result.is_undefined() {
-        request_obj.into()
+    let mut response: Option<InterceptedHttpResponse> = None;
+    let mutated_request_source = if result.is_undefined() {
+        request_obj.clone()
+    } else if let Some(result_obj) = result.as_object() {
+        let status_value = result_obj
+            .get(js_string!("status"), &mut context)
+            .map_err(|err| anyhow!("Failed to read response status in {rule_label}: {err}"))?;
+        if !status_value.is_null() && !status_value.is_undefined() {
+            response = Some(
+                js_object_to_http_response(&result_obj, &mut context)
+                    .map_err(|err| anyhow!("Invalid intercepted response in {rule_label}: {err}"))?,
+            );
+            request_obj.clone()
+        } else {
+            result_obj.clone()
+        }
     } else {
-        result
+        bail!(
+            "'{REQUEST_MUTATION_FUNCTION_NAME}' in {rule_label} must return an object or undefined"
+        );
     };
 
-    let mutated_obj = mutated_value
-        .as_object()
-        .ok_or_else(|| anyhow!("'{REQUEST_MUTATION_FUNCTION_NAME}' in {rule_label} must return an object or undefined"))?;
-
     js_object_to_request(
-        &mutated_obj,
+        &mutated_request_source,
         &original_body,
         &original_body_base64,
         original_body_utf8.as_deref(),
@@ -218,7 +244,7 @@ fn apply_rule_js_code(rule: &RequestMutationRule, idx_1b: usize, req: &mut Mutab
     )
     .map_err(|err| anyhow!("Invalid mutated request object in {rule_label}: {err}"))?;
 
-    Ok(())
+    Ok(response)
 }
 
 fn build_js_context(rule_label: &str) -> Result<JsContext> {
@@ -544,6 +570,86 @@ fn js_object_to_body(
         }
     }
 
+    Ok(body_str.into_bytes())
+}
+
+fn js_object_to_http_response(
+    obj: &boa_engine::object::JsObject,
+    context: &mut JsContext,
+) -> Result<InterceptedHttpResponse> {
+    let status_value = obj
+        .get(js_string!("status"), context)
+        .map_err(|err| anyhow!("Failed to read status: {err}"))?;
+    if status_value.is_null() || status_value.is_undefined() {
+        bail!("Response object must include a numeric 'status' field");
+    }
+
+    let status_number = status_value
+        .to_number(context)
+        .map_err(|err| anyhow!("Invalid status: {err}"))?;
+    if !status_number.is_finite() {
+        bail!("Invalid status: must be a finite number");
+    }
+    if status_number.fract() != 0.0 {
+        bail!("Invalid status: must be an integer");
+    }
+    if status_number < 100.0 || status_number > 599.0 {
+        bail!("Invalid status: must be between 100 and 599");
+    }
+
+    let status_code_u16 = status_number as u16;
+    let status = StatusCode::from_u16(status_code_u16)
+        .map_err(|err| anyhow!("Invalid status code {status_code_u16}: {err}"))?;
+
+    let headers = {
+        let headers_value = obj
+            .get(js_string!("headers"), context)
+            .unwrap_or_else(|_| JsValue::undefined());
+        if headers_value.is_null() || headers_value.is_undefined() {
+            HeaderMap::new()
+        } else {
+            let headers_obj = headers_value
+                .as_object()
+                .ok_or_else(|| anyhow!("headers must be an object"))?;
+            js_object_to_header_map(&headers_obj, context)?
+        }
+    };
+
+    let body = js_object_to_response_body(obj, context)?;
+
+    Ok(InterceptedHttpResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
+fn js_object_to_response_body(obj: &boa_engine::object::JsObject, context: &mut JsContext) -> Result<Vec<u8>> {
+    let body_base64_value = obj
+        .get(js_string!("body_base64"), context)
+        .unwrap_or_else(|_| JsValue::undefined());
+    if !body_base64_value.is_null() && !body_base64_value.is_undefined() {
+        let base64_value = body_base64_value
+            .to_string(context)
+            .map(|v| v.to_std_string_escaped())
+            .map_err(|err| anyhow!("Invalid body_base64: {err}"))?;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(base64_value.as_bytes())
+            .map_err(|err| anyhow!("body_base64 is not valid base64: {err}"))?;
+        return Ok(decoded);
+    }
+
+    let body_value = obj
+        .get(js_string!("body"), context)
+        .unwrap_or_else(|_| JsValue::undefined());
+    if body_value.is_null() || body_value.is_undefined() {
+        return Ok(Vec::new());
+    }
+
+    let body_str = body_value
+        .to_string(context)
+        .map(|v| v.to_std_string_escaped())
+        .map_err(|err| anyhow!("Invalid body: {err}"))?;
     Ok(body_str.into_bytes())
 }
 

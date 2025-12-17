@@ -1,7 +1,7 @@
 use crate::{
     cert::CertificateAuthority,
     filter::{is_match_title, is_match_type, TitleFilter},
-    mutation::{MutableHttpRequest, RequestMutator, JS_LOG_PREFIX},
+    mutation::{InterceptedHttpResponse, MutableHttpRequest, RequestMutator, JS_LOG_PREFIX},
     rewind::Rewind,
     state::State,
     traffic::{extract_mime, Traffic},
@@ -387,6 +387,7 @@ impl Server {
         traffic_done_tx: TrafficDoneSender,
     ) -> Result<Response, hyper::Error> {
         let (parts, body) = req.into_parts();
+        let request_version = parts.version;
         let original_uri = parts.uri.to_string();
         let query = parts.uri.query().map(|v| v.trim_start_matches('?').to_string());
 
@@ -430,25 +431,136 @@ impl Server {
             return Ok(res);
         };
 
-        if let Err(err) = mutator.apply_in_place(&mut mutable_request) {
-            let uri = format_reverse_proxy_uri(base_url, &mutable_request.path, &mutable_request.query);
+        let intercepted_response = match mutator.apply_in_place(&mut mutable_request) {
+            Ok(v) => v,
+            Err(err) => {
+                let uri =
+                    format_reverse_proxy_uri(base_url, &mutable_request.path, &mutable_request.query);
+                let mut traffic = Traffic::new(&uri, mutable_request.method.as_str());
+                traffic.check_match(is_match_title(
+                    &self.title_filters,
+                    &format!("{} {}", mutable_request.method, uri),
+                ));
+                traffic.set_req_headers(&mutable_request.headers);
+
+                let request_body_file = if traffic.valid {
+                    match self.req_body_file(&mut traffic) {
+                        Ok(mut file) => {
+                            if let Err(write_err) = file.write_all(&mutable_request.body) {
+                                return self
+                                    .internal_server_error(write_err, traffic, traffic_done_tx)
+                                    .await;
+                            }
+                            Some(file)
+                        }
+                        Err(err) => {
+                            return self
+                                .internal_server_error(err, traffic, traffic_done_tx)
+                                .await;
+                        }
+                    }
+                } else {
+                    None
+                };
+                drop(request_body_file);
+
+                let err_text = format!("{err:#}");
+                error!("{JS_LOG_PREFIX} Request mutation failed: {err_text}");
+                eprintln!("{JS_LOG_PREFIX} Request mutation failed: {err_text}");
+                let mut res = self
+                    .internal_server_error(&err_text, traffic, traffic_done_tx)
+                    .await?;
+                set_res_body(&mut res, err_text);
+                return Ok(res);
+            }
+        };
+
+        if let Some(mut intercepted_response) = intercepted_response {
+            normalize_intercepted_response(&mut intercepted_response);
+
+            if !mutable_request.path.starts_with('/') {
+                let uri = format_reverse_proxy_uri(
+                    base_url,
+                    &mutable_request.path,
+                    &mutable_request.query,
+                );
+                let mut traffic = Traffic::new(&uri, mutable_request.method.as_str());
+                traffic.check_match(is_match_title(
+                    &self.title_filters,
+                    &format!("{} {}", mutable_request.method, uri),
+                ));
+                traffic.set_req_headers(&mutable_request.headers);
+                let err_text = format!(
+                    "Request mutation produced invalid path '{}': path must start with '/'",
+                    mutable_request.path
+                );
+                let mut res = self
+                    .internal_server_error(&err_text, traffic, traffic_done_tx)
+                    .await?;
+                set_res_body(&mut res, err_text);
+                return Ok(res);
+            }
+
+            normalize_mutated_request(&mut mutable_request);
+            let uri =
+                format_reverse_proxy_uri(base_url, &mutable_request.path, &mutable_request.query);
             let mut traffic = Traffic::new(&uri, mutable_request.method.as_str());
+
             traffic.check_match(is_match_title(
                 &self.title_filters,
                 &format!("{} {}", mutable_request.method, uri),
             ));
+
             traffic.set_req_headers(&mutable_request.headers);
 
-            let request_body_file = if traffic.valid {
+            if traffic.valid {
                 match self.req_body_file(&mut traffic) {
                     Ok(mut file) => {
-                        if let Err(write_err) = file.write_all(&mutable_request.body) {
+                        if let Err(err) = file.write_all(&mutable_request.body) {
                             return self
-                                .internal_server_error(write_err, traffic, traffic_done_tx)
+                                .internal_server_error(err, traffic, traffic_done_tx)
                                 .await;
                         }
-                        Some(file)
                     }
+                    Err(err) => {
+                        return self
+                            .internal_server_error(err, traffic, traffic_done_tx)
+                            .await;
+                    }
+                }
+            }
+
+            let content_type = intercepted_response
+                .headers
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            traffic.check_match(is_match_type(&self.mime_filters, content_type));
+
+            let mut res = Response::default();
+            *res.status_mut() = intercepted_response.status;
+            *res.version_mut() = request_version;
+
+            let mut encoding = String::new();
+            for (key, value) in intercepted_response.headers.iter() {
+                if key == CONTENT_ENCODING {
+                    encoding = value.to_str().map(|v| v.to_string()).unwrap_or_default();
+                }
+            }
+            for name in intercepted_response.headers.keys() {
+                for value in intercepted_response.headers.get_all(name).iter() {
+                    res.headers_mut().append(name.clone(), value.clone());
+                }
+            }
+
+            traffic
+                .set_res_status(intercepted_response.status)
+                .set_http_version(&request_version)
+                .set_res_headers(&intercepted_response.headers);
+
+            let res_body_file = if traffic.valid {
+                match self.res_body_file(&mut traffic, &encoding) {
+                    Ok(v) => Some(v),
                     Err(err) => {
                         return self
                             .internal_server_error(err, traffic, traffic_done_tx)
@@ -458,15 +570,19 @@ impl Server {
             } else {
                 None
             };
-            drop(request_body_file);
 
-            let err_text = format!("{err:#}");
-            error!("{JS_LOG_PREFIX} Request mutation failed: {err_text}");
-            eprintln!("{JS_LOG_PREFIX} Request mutation failed: {err_text}");
-            let mut res = self
-                .internal_server_error(&err_text, traffic, traffic_done_tx)
-                .await?;
-            set_res_body(&mut res, err_text);
+            let response_body = Full::new(Bytes::from(intercepted_response.body))
+                .map_err(|err| anyhow!("{err}"));
+            let res_body = BodyWrapper::new(
+                response_body,
+                res_body_file,
+                Some((traffic.gid, traffic_done_tx)),
+            );
+            *res.body_mut() = BoxBody::new(res_body);
+
+            traffic.set_start_time();
+            self.state.add_traffic(traffic).await;
+
             return Ok(res);
         }
 
@@ -1226,6 +1342,14 @@ fn normalize_mutated_request(req: &mut MutableHttpRequest) {
         req.headers.insert(CONTENT_LENGTH, content_length_value);
     }
     req.headers.remove(TRANSFER_ENCODING);
+}
+
+fn normalize_intercepted_response(res: &mut InterceptedHttpResponse) {
+    res.headers.remove(CONTENT_LENGTH);
+    if let Ok(content_length_value) = HeaderValue::from_str(&res.body.len().to_string()) {
+        res.headers.insert(CONTENT_LENGTH, content_length_value);
+    }
+    res.headers.remove(TRANSFER_ENCODING);
 }
 
 fn set_res_body<T: std::fmt::Display>(res: &mut Response, body: T) {

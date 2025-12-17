@@ -150,6 +150,19 @@ The `req` object contains:
 - `headers` (object of `string` or `string[]`)
 - `body` (string|null), `body_base64` (string), `body_is_utf8` (boolean)
 
+If `mutateRequest(req)` returns an object with a numeric `status` field, `proxyfor` treats it as an intercepted response and returns it immediately (skipping the upstream request). The response object supports:
+- `status` (number)
+- `headers` (object of `string` or `string[]`)
+- `body` (string, optional) or `body_base64` (string, optional; raw bytes)
+
+Example:
+
+```js
+function mutateRequest(req) {
+  return { status: 200, headers: { "content-type": "text/plain" }, body: "hello" };
+}
+```
+
 JS `console.log/info/warn/error` output is forwarded to stdout/stderr prefixed with `[proxyfor-js]`.
 
 ## CA Certificate Installation
